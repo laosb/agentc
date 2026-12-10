@@ -335,7 +335,8 @@ public final class DockerRuntime: ContainerRuntime, Sendable {
     case .currentTerminal, .standardIO:
       attachConnection.startIO(
         stdin: .standardInput, stdout: .standardOutput, stderr: .standardError,
-        observer: configuration.stdioObserver)
+        observer: configuration.stdioObserver,
+        stdinTransform: configuration.stdinTransform)
     case .custom(let stdin, let stdout, let stderr, _):
       attachConnection.startCustomIO(
         stdin: stdin, stdout: stdout, stderr: stderr, observer: configuration.stdioObserver)

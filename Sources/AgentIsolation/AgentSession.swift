@@ -546,6 +546,52 @@ public final class AgentSession<Runtime: ContainerRuntime>: Sendable {
       io = config.allocateTTY ? .currentTerminal : .standardIO
     }
 
+    var stdinTransform: (any StdinTransform)? = nil
+    if config.stagePastedAttachments, case .currentTerminal = io {
+      let policy = PasteAttachmentPolicy.default
+      let mountConflict = mounts.contains { $0.containerPath == policy.containerMountPath }
+      if !mountConflict {
+        let stagingDir = try makeTempDir()
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o755], ofItemAtPath: stagingDir.path)
+        tempDirs.append(stagingDir)
+        mounts.append(
+          .init(
+            hostPath: AgentIsolationPathUtils.resolveSymlinksWithPlatformConsiderations(stagingDir)
+              .path,
+            containerPath: policy.containerMountPath,
+            isReadOnly: true
+          ))
+
+        var mountMappings: [PasteMountMapping] = [
+          PasteMountMapping(hostPrefix: config.workspace.path, containerPrefix: wsContainerPath),
+          PasteMountMapping(hostPrefix: canonicalWorkspace.path, containerPrefix: wsContainerPath),
+        ]
+        for hostMount in config.additionalHostMounts {
+          let canonical = AgentIsolationPathUtils.resolveSymlinksWithPlatformConsiderations(
+            hostMount)
+          let containerPath = AgentIsolationPathUtils.containerMountPath(
+            for: hostMount, scheme: config.mountPathScheme)
+          mountMappings.append(
+            PasteMountMapping(hostPrefix: hostMount.path, containerPrefix: containerPath))
+          mountMappings.append(
+            PasteMountMapping(hostPrefix: canonical.path, containerPrefix: containerPath))
+        }
+        let excludedPrefixes = config.excludeFolders.compactMap { rawFolder -> String? in
+          let folder = rawFolder.trimmingCharacters(in: .init(charactersIn: "/"))
+          guard !folder.isEmpty else { return nil }
+          return "\(wsContainerPath)/\(folder)"
+        }
+        let stager = PasteAttachmentStager(
+          hostStagingDirectory: stagingDir,
+          mountMappings: mountMappings,
+          excludedContainerPrefixes: excludedPrefixes,
+          policy: policy
+        )
+        stdinTransform = BracketedPasteStdinTransform(stager: stager)
+      }
+    }
+
     var containerConfig = ContainerConfiguration(
       entrypoint: entrypoint,
       overridesImageEntrypoint: overridesEntrypoint,
@@ -554,6 +600,7 @@ public final class AgentSession<Runtime: ContainerRuntime>: Sendable {
       mounts: mounts,
       io: io,
       stdioObserver: config.stdioObserver,
+      stdinTransform: stdinTransform,
       cpuCount: config.cpuCount,
       memoryLimitMiB: config.memoryLimitMiB
     )

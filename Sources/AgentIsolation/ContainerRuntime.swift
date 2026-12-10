@@ -164,6 +164,8 @@ public struct ContainerConfiguration: Sendable {
   public var io: IO
   /// Optional callbacks for the bytes forwarded through stdin and stdout.
   public var stdioObserver: StdioObserver?
+  /// Optional stdin byte transform (e.g. bracketed-paste attachment staging).
+  public var stdinTransform: (any StdinTransform)?
   /// Number of CPUs to allocate to the container.
   public var cpuCount: Int
   /// Memory limit for the container in mebibytes (MiB).
@@ -188,6 +190,7 @@ public struct ContainerConfiguration: Sendable {
     mounts: [Mount] = [],
     io: IO = .currentTerminal,
     stdioObserver: StdioObserver? = nil,
+    stdinTransform: (any StdinTransform)? = nil,
     cpuCount: Int = 1,
     memoryLimitMiB: Int = 1536
   ) {
@@ -198,6 +201,7 @@ public struct ContainerConfiguration: Sendable {
     self.mounts = mounts
     self.io = io
     self.stdioObserver = stdioObserver
+    self.stdinTransform = stdinTransform
     self.cpuCount = cpuCount
     self.memoryLimitMiB = memoryLimitMiB
   }

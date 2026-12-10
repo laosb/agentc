@@ -2,6 +2,7 @@
   import AgentIsolation
   import Containerization
   import Foundation
+  import Synchronization
 
   struct ContainerizationReaderStream: Containerization.ReaderStream {
     private let reader: any AgentIsolation.ReaderStream
@@ -63,6 +64,65 @@
     }
 
     func close() throws { try writer.close() }
+  }
+
+  /// Wrap a `Containerization.ReaderStream` with an `AgentIsolation.StdinTransform`
+  /// while keeping raw mode, resize handling, and EOF ownership with Containerization.
+  struct TransformedContainerizationReader: Containerization.ReaderStream {
+    let reader: any Containerization.ReaderStream
+    let transform: any AgentIsolation.StdinTransform
+
+    func stream() -> AsyncStream<Data> {
+      let input = reader.stream()
+      let transform = self.transform
+      return AsyncStream { continuation in
+        let flushGate = Mutex<Task<Void, Never>?>(nil)
+
+        let task = Task {
+          for await data in input {
+            guard !Task.isCancelled else { break }
+            flushGate.withLock { timer in
+              timer?.cancel()
+              timer = nil
+            }
+            let transformed = transform.transform(data)
+            if !transformed.isEmpty {
+              continuation.yield(transformed)
+            }
+            if let timeoutMs = transform.pendingFlushTimeoutMilliseconds {
+              let timerTask = Task {
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                flushGate.withLock { timer in
+                  guard !Task.isCancelled else { return }
+                  timer = nil
+                  let flushed = transform.flush()
+                  if !flushed.isEmpty {
+                    continuation.yield(flushed)
+                  }
+                }
+              }
+              flushGate.withLock { $0 = timerTask }
+            }
+          }
+          flushGate.withLock { timer in
+            timer?.cancel()
+            timer = nil
+          }
+          let trailing = transform.flush()
+          if !trailing.isEmpty {
+            continuation.yield(trailing)
+          }
+          continuation.finish()
+        }
+        continuation.onTermination = { _ in
+          flushGate.withLock { timer in
+            timer?.cancel()
+            timer = nil
+          }
+          task.cancel()
+        }
+      }
+    }
   }
 
 #endif

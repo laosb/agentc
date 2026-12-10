@@ -36,6 +36,7 @@ import Synchronization
 private struct AttachState: ~Copyable, @unchecked Sendable {
   var readSource: DispatchSourceRead?
   var writeSource: DispatchSourceRead?
+  var flushWorkItem: DispatchWorkItem?
   var writerTask: Task<Void, Never>?
   var demuxBuffer = Data()
   var isReadDone = false
@@ -90,7 +91,8 @@ final class DockerStreamAttach: Sendable {
   /// Start bidirectional I/O between the socket and file descriptors.
   func startIO(
     stdin stdinFD: FileDescriptor, stdout stdoutFD: FileDescriptor, stderr stderrFD: FileDescriptor,
-    observer: StdioObserver? = nil
+    observer: StdioObserver? = nil,
+    stdinTransform: (any StdinTransform)? = nil
   ) {
     // Socket -> stdout/stderr
     let socketReadSource = DispatchSource.makeReadSource(
@@ -121,24 +123,59 @@ final class DockerStreamAttach: Sendable {
     self.state.withLock { $0.readSource = socketReadSource }
     socketReadSource.resume()
 
-    // stdin -> socket
+    // stdin -> socket (serial queue so stdinTransform + flush timer stay strictly FIFO)
+    let stdinQueue = DispatchQueue(label: "com.agentc.docker-stdin", qos: .userInteractive)
     let stdinReadSource = DispatchSource.makeReadSource(
       fileDescriptor: stdinFD.rawValue,
-      queue: DispatchQueue.global(qos: .userInteractive))
+      queue: stdinQueue)
+    let forwardStdin: (Data) -> Void = { [weak self] payload in
+      guard let self, !payload.isEmpty else { return }
+      observer?.stdin(payload)
+      payload.withUnsafeBytes { _ = try? FileDescriptor(rawValue: self.fd).writeAll($0) }
+    }
     stdinReadSource.setEventHandler { [weak self] in
       guard let self = self else { return }
       let ended = Self.readAvailable(from: stdinFD.rawValue, bufferSize: 4096) { data in
-        observer?.stdin(data)
-        data.withUnsafeBytes { _ = try? FileDescriptor(rawValue: self.fd).writeAll($0) }
+        if let stdinTransform {
+          self.state.withLock {
+            $0.flushWorkItem?.cancel()
+            $0.flushWorkItem = nil
+          }
+          let transformed = stdinTransform.transform(data)
+          forwardStdin(transformed)
+          if let timeoutMs = stdinTransform.pendingFlushTimeoutMilliseconds {
+            let item = DispatchWorkItem { [weak self] in
+              guard let self else { return }
+              self.state.withLock { $0.flushWorkItem = nil }
+              let flushed = stdinTransform.flush()
+              forwardStdin(flushed)
+            }
+            self.state.withLock { $0.flushWorkItem = item }
+            stdinQueue.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: item)
+          }
+        } else {
+          forwardStdin(data)
+        }
       }
       if ended {
+        if let stdinTransform {
+          self.state.withLock {
+            $0.flushWorkItem?.cancel()
+            $0.flushWorkItem = nil
+          }
+          forwardStdin(stdinTransform.flush())
+        }
         stdinReadSource.cancel()
         if !self.tty { self.closeStdinHalf() }
       }
     }
     stdinReadSource.setCancelHandler { [weak self] in
       guard let self = self else { return }
-      self.state.withLock { $0.writeSource = nil }
+      self.state.withLock {
+        $0.flushWorkItem?.cancel()
+        $0.flushWorkItem = nil
+        $0.writeSource = nil
+      }
     }
     self.state.withLock { $0.writeSource = stdinReadSource }
     stdinReadSource.resume()
@@ -183,6 +220,8 @@ final class DockerStreamAttach: Sendable {
       state.readSource = nil
       state.writeSource?.cancel()
       state.writeSource = nil
+      state.flushWorkItem?.cancel()
+      state.flushWorkItem = nil
       state.writerTask?.cancel()
       state.writerTask = nil
       if !state.isReadDone {

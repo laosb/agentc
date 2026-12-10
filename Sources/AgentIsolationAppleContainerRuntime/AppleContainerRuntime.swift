@@ -405,6 +405,12 @@
             containerConfig.process.stdout = ContainerizationWriter(stdout)
             containerConfig.process.stderr = ContainerizationWriter(stderr)
           }
+          if let stdinTransform = configuration.stdinTransform,
+            let stdin = containerConfig.process.stdin
+          {
+            containerConfig.process.stdin = TransformedContainerizationReader(
+              reader: stdin, transform: stdinTransform)
+          }
           if let observer = configuration.stdioObserver {
             if let stdin = containerConfig.process.stdin {
               containerConfig.process.stdin = ObservedContainerizationReader(
