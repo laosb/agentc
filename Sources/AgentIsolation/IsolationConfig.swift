@@ -148,6 +148,11 @@ public struct IsolationConfig: Sendable {
   /// Optional observation of session stdin/stdout, without changing terminal mode.
   public var stdioObserver: StdioObserver?
 
+  /// When true (the default) and the session is attached to the current terminal,
+  /// host media files pasted via bracketed paste are copied into a session-private
+  /// read-only mount (`/tmp/attachments`) and their paths rewritten for the container.
+  public var stagePastedAttachments: Bool
+
   /// What the resolved bootstrap can take part in.
   ///
   /// Declared alongside the resolved artifact rather than guessed from its path:
@@ -187,6 +192,7 @@ public struct IsolationConfig: Sendable {
     customPTY: Bool = false,
     diagnostics: StartupDiagnostics? = nil,
     stdioObserver: StdioObserver? = nil,
+    stagePastedAttachments: Bool = true,
     bootstrapCapabilities: BootstrapCapabilities = [],
     repairProfileOwnership: Bool = false,
     profileOwnershipFastPathOptIn: Bool = false
@@ -210,6 +216,7 @@ public struct IsolationConfig: Sendable {
     self.customPTY = customPTY
     self.diagnostics = diagnostics
     self.stdioObserver = stdioObserver
+    self.stagePastedAttachments = stagePastedAttachments
     self.bootstrapCapabilities = bootstrapCapabilities
     self.repairProfileOwnership = repairProfileOwnership
     self.profileOwnershipFastPathOptIn = profileOwnershipFastPathOptIn
