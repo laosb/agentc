@@ -4,6 +4,7 @@
   import ContainerizationArchive
   import ContainerizationOCI
   import ContainerizationOS
+  import Darwin
   import Foundation
   import Logging
   import SOCKSNetwork
@@ -275,7 +276,19 @@
       switch configuration.io {
       case .currentTerminal:
         terminal = try? Terminal.current
-        try terminal?.setraw()
+        if let t = terminal {
+          try t.setraw()
+          // ContainerizationOS.Terminal.setraw() re-enables OPOST (ONLCR) on the
+          // host TTY, which rewrites guest raw-mode LF (\n) into CRLF (\r\n) and
+          // corrupts TUI cursor positioning (e.g. agy / Bubbletea / Neovim).
+          // The Linux guest PTY already handles ONLCR in cooked mode; the host TTY
+          // must stay a transparent raw pipe.
+          var attr = termios()
+          if tcgetattr(t.handle.fileDescriptor, &attr) == 0 {
+            attr.c_oflag &= ~tcflag_t(OPOST)
+            _ = tcsetattr(t.handle.fileDescriptor, TCSANOW, &attr)
+          }
+        }
       default:
         break
       }
