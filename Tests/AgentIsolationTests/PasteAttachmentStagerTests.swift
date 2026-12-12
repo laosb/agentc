@@ -34,9 +34,9 @@ struct PasteAttachmentStagerTests {
     let stager = PasteAttachmentStager(hostStagingDirectory: stagingDir)
     let rewritten = stager.rewritePastePayload("\(imageURL.path) ")
 
-    #expect(rewritten == "/tmp/attachments/1-rex-clipboard-08EF5E29.png ")
+    #expect(rewritten == "/tmp/attachments/attachment-1.png ")
 
-    let stagedFile = stagingDir.appendingPathComponent("1-rex-clipboard-08EF5E29.png")
+    let stagedFile = stagingDir.appendingPathComponent("attachment-1.png")
     #expect(try Data(contentsOf: stagedFile) == payloadBytes)
 
     // Verify file is world-readable (0644) for non-root container user.
@@ -64,20 +64,20 @@ struct PasteAttachmentStagerTests {
     let stager = PasteAttachmentStager(hostStagingDirectory: stagingDir)
 
     let escaped = imgURL.path.replacingOccurrences(of: " ", with: "\\ ")
-    #expect(stager.rewritePastePayload(escaped) == "/tmp/attachments/1-screen-shot.png")
+    #expect(stager.rewritePastePayload(escaped) == "/tmp/attachments/attachment-1.png")
 
     // Re-pasting the same file deduplicates to the existing staged file.
-    #expect(stager.rewritePastePayload("'\(imgURL.path)'") == "/tmp/attachments/1-screen-shot.png")
+    #expect(stager.rewritePastePayload("'\(imgURL.path)'") == "/tmp/attachments/attachment-1.png")
     #expect(
-      stager.rewritePastePayload("\"\(imgURL.path)\"") == "/tmp/attachments/1-screen-shot.png")
+      stager.rewritePastePayload("\"\(imgURL.path)\"") == "/tmp/attachments/attachment-1.png")
     #expect(
-      stager.rewritePastePayload(imgURL.absoluteString) == "/tmp/attachments/1-screen-shot.png")
+      stager.rewritePastePayload(imgURL.absoluteString) == "/tmp/attachments/attachment-1.png")
 
     // Multi-file paste: existing image + new video.
     let multi = "'\(imgURL.path)' '\(vidURL.path)'"
     #expect(
       stager.rewritePastePayload(multi)
-        == "/tmp/attachments/1-screen-shot.png /tmp/attachments/2-demo-clip.mp4")
+        == "/tmp/attachments/attachment-1.png /tmp/attachments/attachment-2.mp4")
   }
 
   @Test("Maps already-mounted workspace files without copying and respects excludeFolders")
@@ -176,9 +176,9 @@ struct PasteAttachmentStagerTests {
 
       let stager = PasteAttachmentStager(hostStagingDirectory: stagingDir)
       let rewritten = stager.rewritePastePayload(imgURL.path)
-      #expect(rewritten == "/tmp/attachments/1-shot.png")
+      #expect(rewritten == "/tmp/attachments/attachment-1.png")
 
-      let stagedPath = stagingDir.appendingPathComponent("1-shot.png").path
+      let stagedPath = stagingDir.appendingPathComponent("attachment-1.png").path
       #expect(getxattr(stagedPath, xattrName, nil, 0, 0, 0) == -1)
     }
   #endif
@@ -221,7 +221,8 @@ struct PasteAttachmentStagerTests {
       collected.append(transform.transform(Data(bytes[i..<end])))
     }
     #expect(
-      String(data: collected, encoding: .utf8) == "\u{1B}[200~/tmp/attachments/1-clip.png\u{1B}[201~"
+      String(data: collected, encoding: .utf8)
+        == "\u{1B}[200~/tmp/attachments/attachment-1.png\u{1B}[201~"
     )
     #expect(transform.pendingFlushTimeoutMilliseconds == nil)
 
@@ -275,5 +276,77 @@ struct PasteAttachmentStagerTests {
     #expect(!nonTTYContainer.mounts.contains { $0.containerPath == "/tmp/attachments" })
     #expect(nonTTYContainer.stdinTransform == nil)
     _ = try await nonTTYSession.wait()
+  }
+
+  @Test("Strips host screenshot names and local timestamps from staged filenames")
+  func stripsHostScreenshotTimestamps() throws {
+    let root = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let stagingDir = root.appendingPathComponent("staging")
+    try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+    let cnShot = root.appendingPathComponent("截屏2026-12-11 10.19.24.png")
+    try Data("png".utf8).write(to: cnShot)
+
+    let stager = PasteAttachmentStager(hostStagingDirectory: stagingDir)
+    let rewritten = stager.rewritePastePayload("'\(cnShot.path)'")
+    #expect(rewritten == "/tmp/attachments/attachment-1.png")
+    #expect(!rewritten.contains("2026"))
+    #expect(!rewritten.contains("10.19"))
+  }
+
+  @Test("PasteMetadataStripper removes PNG iCCP/pHYs/tEXt/eXIf and JPEG APP1/APP2/COM chunks")
+  func stripsBinaryImageMetadata() {
+    func pngChunk(_ type: String, payload: [UInt8]) -> [UInt8] {
+      let len = UInt32(payload.count)
+      return [
+        UInt8((len >> 24) & 0xff), UInt8((len >> 16) & 0xff),
+        UInt8((len >> 8) & 0xff), UInt8(len & 0xff),
+      ] + Array(type.utf8) + payload + [0, 0, 0, 0]
+    }
+    let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    let png =
+      pngSig
+      + pngChunk("IHDR", payload: [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0])
+      + pngChunk("iCCP", payload: Array("Display P3".utf8))
+      + pngChunk("pHYs", payload: [0, 0, 0x16, 0x25, 0, 0, 0x16, 0x25, 1])
+      + pngChunk("tEXt", payload: Array("Software\0macOS".utf8))
+      + pngChunk("eXIf", payload: Array("+08:00".utf8))
+      + pngChunk("IDAT", payload: [1, 2, 3])
+      + pngChunk("IEND", payload: [])
+
+    let strippedPNG = PasteMetadataStripper.strip(png, ext: "png")
+    let pngText = String(decoding: strippedPNG, as: UTF8.self)
+    #expect(pngText.contains("IHDR"))
+    #expect(pngText.contains("IDAT"))
+    #expect(pngText.contains("IEND"))
+    #expect(!pngText.contains("iCCP"))
+    #expect(!pngText.contains("Display P3"))
+    #expect(!pngText.contains("pHYs"))
+    #expect(!pngText.contains("tEXt"))
+    #expect(!pngText.contains("eXIf"))
+
+    // Minimal JPEG with APP0 (kept), APP1 EXIF (dropped), APP2 ICC (dropped), COM (dropped), SOS..EOI (kept).
+    func jpegSegment(_ marker: UInt8, body: [UInt8]) -> [UInt8] {
+      let len = UInt16(body.count + 2)
+      return [0xFF, marker, UInt8(len >> 8), UInt8(len & 0xFF)] + body
+    }
+    let jpeg: [UInt8] =
+      [0xFF, 0xD8]
+      + jpegSegment(0xE0, body: Array("JFIF\0".utf8))
+      + jpegSegment(0xE1, body: Array("Exif\0\0+08:00 Apple".utf8))
+      + jpegSegment(0xE2, body: Array("ICC_PROFILE Display P3".utf8))
+      + jpegSegment(0xFE, body: Array("Created in Beijing".utf8))
+      + [0xFF, 0xDA, 0x00, 0x02, 0xAA, 0xBB, 0xFF, 0xD9]
+
+    let strippedJPEG = PasteMetadataStripper.strip(jpeg, ext: "jpg")
+    let jpegText = String(decoding: strippedJPEG, as: UTF8.self)
+    #expect(jpegText.contains("JFIF"))
+    #expect(!jpegText.contains("Exif"))
+    #expect(!jpegText.contains("+08:00"))
+    #expect(!jpegText.contains("Display P3"))
+    #expect(!jpegText.contains("Beijing"))
+    #expect(strippedJPEG.suffix(2) == [0xFF, 0xD9])
   }
 }

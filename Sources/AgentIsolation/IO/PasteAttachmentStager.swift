@@ -281,7 +281,10 @@ public final class PasteAttachmentStager: Sendable {
     }
 
     let destURL = hostStagingDirectory.appendingPathComponent(filename)
-    guard Self.copyPureBytes(from: hostPath, to: destURL.path, maxBytes: policy.maxFileBytes) else {
+    guard
+      Self.copyPureBytes(
+        from: hostPath, to: destURL.path, ext: ext, maxBytes: policy.maxFileBytes)
+    else {
       _ = unlink(destURL.path)
       state.withLock { st in
         if st.totalStagedBytes >= fileSize {
@@ -316,43 +319,19 @@ public final class PasteAttachmentStager: Sendable {
     )
   }
 
-  /// Build a neutral, ASCII-safe filename (`<seq>-<stem>.<ext>`) with no spaces
-  /// or host path components.
-  private static func sanitizedFilename(sequence: Int, originalURL: URL, ext: String) -> String {
-    let rawStem = originalURL.deletingPathExtension().lastPathComponent
-    var cleaned = ""
-    cleaned.reserveCapacity(min(rawStem.count, 48))
-    for scalar in rawStem.unicodeScalars {
-      if cleaned.count >= 48 { break }
-      let v = scalar.value
-      let isSafe =
-        (v >= 0x30 && v <= 0x39)  // 0-9
-        || (v >= 0x41 && v <= 0x5A)  // A-Z
-        || (v >= 0x61 && v <= 0x7A)  // a-z
-        || v == 0x2D  // -
-        || v == 0x5F  // _
-        || v == 0x2E  // .
-      if isSafe {
-        cleaned.unicodeScalars.append(scalar)
-      } else if cleaned.last != "-" {
-        cleaned.append("-")
-      }
-    }
-    while cleaned.hasPrefix(".") || cleaned.hasPrefix("-") {
-      cleaned.removeFirst()
-    }
-    while cleaned.hasSuffix("-") || cleaned.hasSuffix(".") {
-      cleaned.removeLast()
-    }
-    let stem = cleaned.isEmpty ? "file" : cleaned
-    return "\(sequence)-\(stem).\(ext)"
+  /// Build an opaque, neutral filename (`attachment-<seq>.<ext>`) so host screenshot
+  /// names and local wall-clock timestamps never leak into the container.
+  private static func sanitizedFilename(sequence: Int, originalURL _: URL, ext: String) -> String {
+    return "attachment-\(sequence).\(ext)"
   }
 
   /// Copy only raw file bytes (no extended attributes / quarantine metadata) into a
   /// freshly created `0644` file readable by the non-root container user.
-  private static func copyPureBytes(from sourcePath: String, to destPath: String, maxBytes: UInt64)
-    -> Bool
-  {
+  /// For PNG and JPEG images, also strips embedded metadata chunks (Apple Display P3
+  /// `iCCP`, Retina `pHYs`, EXIF `+08:00` timestamps/device tags, XMP, comments).
+  private static func copyPureBytes(
+    from sourcePath: String, to destPath: String, ext: String, maxBytes: UInt64
+  ) -> Bool {
     let srcFD = open(sourcePath, O_RDONLY | O_CLOEXEC)
     guard srcFD >= 0 else { return false }
     defer { close(srcFD) }
@@ -369,6 +348,12 @@ public final class PasteAttachmentStager: Sendable {
 
     // Ensure container user can read regardless of host umask.
     _ = fchmod(dstFD, 0o644)
+
+    if ext == "png" || ext == "jpg" || ext == "jpeg" {
+      guard let raw = readAllBytes(from: srcFD, maxBytes: maxBytes) else { return false }
+      let stripped = PasteMetadataStripper.strip(raw, ext: ext)
+      return writeAllBytes(stripped, to: dstFD)
+    }
 
     let chunkSize = 64 * 1024
     let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
@@ -398,6 +383,42 @@ public final class PasteAttachmentStager: Sendable {
         guard written > 0 else { return false }
         writtenTotal += written
       }
+    }
+  }
+
+  private static func readAllBytes(from fd: Int32, maxBytes: UInt64) -> [UInt8]? {
+    let chunkSize = 64 * 1024
+    var chunk = [UInt8](repeating: 0, count: chunkSize)
+    var out: [UInt8] = []
+    while true {
+      let bytesRead = chunk.withUnsafeMutableBytes { buf in
+        read(fd, buf.baseAddress, chunkSize)
+      }
+      if bytesRead < 0 {
+        if errno == EINTR { continue }
+        return nil
+      }
+      if bytesRead == 0 { return out }
+      if UInt64(out.count) + UInt64(bytesRead) > maxBytes { return nil }
+      out.append(contentsOf: chunk.prefix(bytesRead))
+    }
+  }
+
+  private static func writeAllBytes(_ bytes: [UInt8], to fd: Int32) -> Bool {
+    guard !bytes.isEmpty else { return true }
+    return bytes.withUnsafeBytes { buf in
+      guard let base = buf.baseAddress else { return false }
+      var writtenTotal = 0
+      while writtenTotal < bytes.count {
+        let written = write(fd, base.advanced(by: writtenTotal), bytes.count - writtenTotal)
+        if written < 0 {
+          if errno == EINTR { continue }
+          return false
+        }
+        guard written > 0 else { return false }
+        writtenTotal += written
+      }
+      return true
     }
   }
 
@@ -505,6 +526,102 @@ public final class PasteAttachmentStager: Sendable {
         out.append("\\")
       }
       out.append(ch)
+    }
+    return out
+  }
+}
+
+/// Pure-Swift binary metadata stripper for pasted PNG and JPEG images.
+/// Falls back to original bytes if an image is truncated or malformed.
+public enum PasteMetadataStripper {
+  private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+  // Drop Apple Display P3 ICC profile, Retina pHYs DPI, EXIF, timestamps, and text chunks.
+  private static let strippedPNGChunks: Set<String> = [
+    "iCCP", "eXIf", "tEXt", "zTXt", "iTXt", "tIME", "pHYs",
+  ]
+
+  public static func strip(_ bytes: [UInt8], ext: String) -> [UInt8] {
+    switch ext.lowercased() {
+    case "png":
+      return stripPNG(bytes) ?? bytes
+    case "jpg", "jpeg":
+      return stripJPEG(bytes) ?? bytes
+    default:
+      return bytes
+    }
+  }
+
+  private static func stripPNG(_ bytes: [UInt8]) -> [UInt8]? {
+    guard bytes.count >= 8, Array(bytes.prefix(8)) == pngSignature else { return nil }
+    var out = pngSignature
+    out.reserveCapacity(bytes.count)
+    var offset = 8
+    var sawIEND = false
+    while offset < bytes.count {
+      guard offset + 12 <= bytes.count else { return nil }
+      let length =
+        Int(bytes[offset]) << 24 | Int(bytes[offset + 1]) << 16 | Int(bytes[offset + 2]) << 8
+        | Int(bytes[offset + 3])
+      guard length >= 0, offset + 12 + length <= bytes.count else { return nil }
+      let chunkEnd = offset + 12 + length
+      let type = String(decoding: bytes[(offset + 4)..<(offset + 8)], as: UTF8.self)
+      if !strippedPNGChunks.contains(type) {
+        out.append(contentsOf: bytes[offset..<chunkEnd])
+      }
+      offset = chunkEnd
+      if type == "IEND" {
+        sawIEND = true
+        break
+      }
+    }
+    return sawIEND ? out : nil
+  }
+
+  private static func stripJPEG(_ bytes: [UInt8]) -> [UInt8]? {
+    guard bytes.count >= 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return nil }
+    var out: [UInt8] = [0xFF, 0xD8]
+    out.reserveCapacity(bytes.count)
+    var offset = 2
+    while offset < bytes.count {
+      guard bytes[offset] == 0xFF else { return nil }
+      while offset < bytes.count && bytes[offset] == 0xFF { offset += 1 }
+      guard offset < bytes.count else { return nil }
+      let marker = bytes[offset]
+      offset += 1
+
+      // Start of Scan (SOS): copy marker + entropy-coded image data verbatim through EOI.
+      if marker == 0xDA {
+        out.append(0xFF)
+        out.append(marker)
+        out.append(contentsOf: bytes[offset...])
+        return out
+      }
+      // End of Image (EOI) or standalone restart/TEM markers.
+      if marker == 0xD9 {
+        out.append(0xFF)
+        out.append(marker)
+        return out
+      }
+      if (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01 {
+        out.append(0xFF)
+        out.append(marker)
+        continue
+      }
+
+      guard offset + 2 <= bytes.count else { return nil }
+      let segLen = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+      guard segLen >= 2, offset + segLen <= bytes.count else { return nil }
+      let segEnd = offset + segLen
+
+      // Drop APP1 (EXIF/XMP), APP2 (ICC), APP13 (IPTC), APP14 (Adobe), COM (comments).
+      let shouldDrop =
+        marker == 0xE1 || marker == 0xE2 || marker == 0xED || marker == 0xEE || marker == 0xFE
+      if !shouldDrop {
+        out.append(0xFF)
+        out.append(marker)
+        out.append(contentsOf: bytes[offset..<segEnd])
+      }
+      offset = segEnd
     }
     return out
   }
